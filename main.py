@@ -185,11 +185,13 @@ def main():
 
         frame_limpio = frame.copy()
         manos = detector.procesar(frame)
+        cara_norm = detector.obtener_cara_normalizada()
 
+        # Congelamos coordenadas en cuanto empiezas a pellizcar para que no se mueva mientras cierras la otra mano
+        alguna_pellizcando = any(m["pellizco"] for m in manos)
         ambas_pellizcando = (len(manos) >= 2 and manos[0]["pellizco"] and manos[1]["pellizco"])
 
-        # Sigue tus dos dedos índices en todo momento mientras no estén ambas manos pellizcando
-        if len(manos) >= 2 and (zona_activa is None or not zona_activa.fijada) and not ambas_pellizcando:
+        if len(manos) >= 2 and (zona_activa is None or not zona_activa.fijada) and not alguna_pellizcando:
             p1 = manos[0]["indice"]
             p2 = manos[1]["indice"]
             if zona_activa is None:
@@ -203,8 +205,8 @@ def main():
                 zona_activa.fijada = not zona_activa.fijada
                 zona_activa.flash_bloqueo = 8
                 if zona_activa.fijada:
-                    zona_activa.iniciar_sesion_sandevistan(frame_limpio)
-                cooldown_bloqueo = 22
+                    zona_activa.iniciar_sesion_sandevistan(frame_limpio, manos=manos, cara_norm=cara_norm)
+                cooldown_bloqueo = 20
                 frames_doble_pinch = 0
         else:
             frames_doble_pinch = 0
@@ -222,7 +224,7 @@ def main():
         if zona_activa is not None:
             x1, y1 = max(0, zona_activa.x1), max(0, zona_activa.y1)
             x2, y2 = min(w, zona_activa.x2), min(h, zona_activa.y2)
-            frame_efecto = zona_activa.aplicar(frame_limpio, manos=manos)
+            frame_efecto = zona_activa.aplicar(frame_limpio, manos=manos, cara_norm=cara_norm)
             if (x2 - x1) >= 24 and (y2 - y1) >= 24:
                 frame[y1:y2, x1:x2] = frame_efecto[y1:y2, x1:x2]
                 grosor = 4 if zona_activa.flash_bloqueo > 0 else 2
