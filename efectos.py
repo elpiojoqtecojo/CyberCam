@@ -23,15 +23,19 @@ class ZonaEfecto:
         self.fijada = False
         self.flash_bloqueo = 0
 
-        self.clones_fijos = deque(maxlen=42)
+        # Poses congeladas en coordenadas globales (no dependen del tamaño del cuadro y van a 60 FPS)
+        self.clones_fijos = deque(maxlen=45)
         self.ultimo_centroide = None
         self.color_idx = 0
 
-        self.prev_gray_crop = None
-        self.motion_hold_crop = None
+        # Modelo de fondo selectivo en CIELAB (320x180)
+        self.bg_lab = None
+        self.prev_gray_small = None
+        self.motion_hold_small = None
+        self.static_timer = None
 
         self.k_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-        self.k_large = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+        self.k_large = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
         self.paleta_sandevistan = _generar_rueda_16_colores()
 
     def _crear_clon_coloreado(self, recorte_bgr, c_idx):
@@ -42,12 +46,125 @@ class ZonaEfecto:
         contraste = np.clip((gris - 0.10) * 1.45, 0.0, 1.0)[:, :, np.newaxis]
         return (sombra + contraste * (luz - sombra)).astype(np.uint8)
 
-    def iniciar_sesion_sandevistan(self, frame_actual):
+    def _actualizar_segmentacion_global(self, frame, manos=None, cara_norm=None):
+        """Calcula la máscara anti-aliased de primer plano (cuerpo + cara + manos) sin falsos positivos de pared."""
+        h, w, _ = frame.shape
+        sw, sh = 320, 180
+        small = cv2.resize(frame, (sw, sh), interpolation=cv2.INTER_LINEAR)
+        blur = cv2.GaussianBlur(small, (5, 5), 0)
+        lab = cv2.cvtColor(blur, cv2.COLOR_BGR2LAB).astype(np.float32)
+        gray = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY)
+
+        if self.bg_lab is None:
+            self.bg_lab = lab.copy()
+            self.prev_gray_small = gray.copy()
+            self.motion_hold_small = np.zeros((sh, sw), dtype=np.uint8)
+            self.static_timer = np.zeros((sh, sw), dtype=np.uint8)
+
+        diff_step = cv2.absdiff(gray, self.prev_gray_small)
+        self.prev_gray_small = gray.copy()
+
+        # 1. Movimiento instantáneo en vivo
+        mov_ahora = (diff_step > 13).astype(np.uint8) * 255
+        mov_ahora = cv2.dilate(mov_ahora, self.k_small, iterations=1)
+        self.motion_hold_small = np.maximum(cv2.subtract(self.motion_hold_small, 36), mov_ahora)
+
+        # 2. Diferencia cromática frente al fondo (bajo peso en L para ignorar cambios de exposición de webcam)
+        dl = np.abs(lab[:, :, 0] - self.bg_lab[:, :, 0]) * 0.42
+        da = np.abs(lab[:, :, 1] - self.bg_lab[:, :, 1]) * 1.65
+        db = np.abs(lab[:, :, 2] - self.bg_lab[:, :, 2]) * 1.65
+        mask_bg = ((dl + da + db) > 25.0).astype(np.uint8) * 255
+
+        # 3. Anclaje anatómico de cabeza/torso y manos IA para evitar cualquier duda al cruzar la mano por la cara
+        mask_anclas = np.zeros((sh, sw), dtype=np.uint8)
+        if cara_norm is not None:
+            fx, fy, fw, fh = cara_norm
+            cx_f = int(round((fx + fw * 0.5) * sw))
+            cy_f = int(round((fy + fh * 0.55) * sh))
+            rx_f = max(10, int(round(fw * 0.65 * sw)))
+            ry_f = max(12, int(round(fh * 0.80 * sh)))
+            cv2.ellipse(mask_anclas, (cx_f, cy_f), (rx_f, ry_f), 0, 0, 360, 255, -1)
+            # Cuello y parte superior de hombros debajo de la cara
+            y_hombros = min(sh, int(round((fy + fh * 1.75) * sh)))
+            cv2.rectangle(
+                mask_anclas,
+                (max(0, cx_f - int(rx_f * 1.45)), cy_f),
+                (min(sw, cx_f + int(rx_f * 1.45)), y_hombros),
+                255,
+                -1,
+            )
+
+        if manos:
+            sx, sy = sw / float(w), sh / float(h)
+            for m in manos:
+                lm = m.get("landmarks")
+                if lm is not None and len(lm) >= 21:
+                    pts_s = np.round(lm * np.array([sx, sy], dtype=np.float32)).astype(np.int32)
+                    hull = cv2.convexHull(pts_s)
+                    cv2.fillConvexPoly(mask_anclas, hull, 255)
+                    cv2.polylines(mask_anclas, [hull], True, 255, 4)
+
+        fg_raw = cv2.bitwise_or(mask_bg, self.motion_hold_small)
+        fg_raw = cv2.bitwise_or(fg_raw, mask_anclas)
+
+        fg_clean = cv2.morphologyEx(fg_raw, cv2.MORPH_OPEN, self.k_small, iterations=1)
+        fg_clean = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, self.k_large, iterations=2)
+
+        contornos, _ = cv2.findContours(fg_clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        silueta_small = np.zeros((sh, sw), dtype=np.uint8)
+        for c in contornos:
+            if cv2.contourArea(c) >= 220:
+                cv2.drawContours(silueta_small, [c], -1, 255, -1)
+
+        # 4. Actualizamos el fondo SOLO fuera de la silueta humana (jamás absorbe tu cara ni tu cuerpo)
+        quieto = diff_step < 4
+        self.static_timer = np.where(quieto, np.minimum(255, self.static_timer + 1), 0)
+
+        fuera_persona = cv2.bitwise_not(cv2.dilate(silueta_small, self.k_large, iterations=1))
+        cv2.accumulateWeighted(lab, self.bg_lab, 0.015, mask=fuera_persona)
+
+        pared_descubierta = cv2.bitwise_and(fuera_persona, (self.static_timer >= 14).astype(np.uint8) * 255)
+        cv2.accumulateWeighted(lab, self.bg_lab, 0.22, mask=pared_descubierta)
+
+        # Escalamos con bordes suaves anti-aliased
+        alpha_full = cv2.resize(silueta_small, (w, h), interpolation=cv2.INTER_LINEAR)
+        alpha_full = cv2.GaussianBlur(alpha_full, (7, 7), 0)
+        alpha_full = np.clip((alpha_full.astype(np.int16) - 64) * 2, 0, 255).astype(np.uint8)
+
+        mov_full = cv2.resize(mov_ahora, (w, h), interpolation=cv2.INTER_NEAREST)
+        return alpha_full, mov_full
+
+    def _capturar_clon_en_portal(self, frame_vivo, alpha_full, x1, y1, x2, y2):
+        alpha_portal = alpha_full[y1:y2, x1:x2]
+        mask_bin = (alpha_portal > 127).astype(np.uint8)
+        if cv2.countNonZero(mask_bin) < 900:
+            return False
+
+        rx, ry, rw, rh = cv2.boundingRect(mask_bin)
+        if rw < 14 or rh < 14:
+            return False
+
+        gx, gy = x1 + rx, y1 + ry
+        recorte_tight = frame_vivo[gy:gy + rh, gx:gx + rw]
+        alpha_tight = alpha_full[gy:gy + rh, gx:gx + rw].copy()
+        clon_bgr = self._crear_clon_coloreado(recorte_tight, self.color_idx)
+
+        self.clones_fijos.append({
+            "gx": gx,
+            "gy": gy,
+            "gw": rw,
+            "gh": rh,
+            "bgr": clon_bgr,
+            "alpha": alpha_tight,
+        })
+        self.color_idx += 1
+        return True
+
+    def iniciar_sesion_sandevistan(self, frame_actual, manos=None, cara_norm=None):
+        """Congela tu pose inicial exacta en el momento en que bloqueas el cuadro."""
         self.clones_fijos.clear()
         self.ultimo_centroide = None
         self.color_idx = 0
-        self.prev_gray_crop = None
-        self.motion_hold_crop = None
 
         h, w, _ = frame_actual.shape
         x1 = max(0, min(w - 1, self.x1))
@@ -56,13 +173,8 @@ class ZonaEfecto:
         y2 = max(0, min(h, self.y2))
 
         if (x2 - x1) >= 24 and (y2 - y1) >= 24:
-            recorte_init = frame_actual[y1:y2, x1:x2].copy()
-            blur_init = cv2.GaussianBlur(recorte_init, (5, 5), 0)
-            self.clones_fijos.append({
-                "lab": cv2.cvtColor(blur_init, cv2.COLOR_BGR2LAB).astype(np.float32),
-                "clon_bgr": self._crear_clon_coloreado(recorte_init, self.color_idx),
-            })
-            self.color_idx += 1
+            alpha_full, _ = self._actualizar_segmentacion_global(frame_actual, manos=manos, cara_norm=cara_norm)
+            self._capturar_clon_en_portal(frame_actual, alpha_full, x1, y1, x2, y2)
 
     def actualizar_coords(self, x1, y1, x2, y2):
         cx = (x1 + x2) * 0.5
@@ -75,18 +187,23 @@ class ZonaEfecto:
         self.x2 = int(round(cx + half_w))
         self.y2 = int(round(cy + half_h))
 
-    def aplicar(self, frame, manos=None):
+    def aplicar(self, frame, manos=None, cara_norm=None):
         h, w, _ = frame.shape
         x1 = max(0, min(w - 1, self.x1))
         y1 = max(0, min(h - 1, self.y1))
         x2 = max(0, min(w, self.x2))
         y2 = max(0, min(h, self.y2))
 
+        if self.modo == "sandevistan":
+            alpha_full, mov_full = self._actualizar_segmentacion_global(frame, manos=manos, cara_norm=cara_norm)
+        else:
+            alpha_full, mov_full = None, None
+
         if (x2 - x1) >= 24 and (y2 - y1) >= 24:
             recorte = frame[y1:y2, x1:x2]
             if recorte.size > 0:
                 if self.modo == "sandevistan":
-                    frame[y1:y2, x1:x2] = self._render_sandevistan(recorte, x1, y1, manos)
+                    frame[y1:y2, x1:x2] = self._render_sandevistan(frame, recorte, alpha_full, mov_full, x1, y1, x2, y2)
                 elif self.modo == "termico":
                     frame[y1:y2, x1:x2] = cv2.applyColorMap(recorte, cv2.COLORMAP_INFERNO)
                 elif self.modo == "comic":
@@ -107,94 +224,53 @@ class ZonaEfecto:
 
         return frame
 
-    def _render_sandevistan(self, recorte_vivo, x1, y1, manos):
+    def _render_sandevistan(self, frame_vivo, recorte_vivo, alpha_full, mov_full, x1, y1, x2, y2):
         if not self.fijada:
             return recorte_vivo
 
-        rh, rw, _ = recorte_vivo.shape
-        blur_vivo = cv2.GaussianBlur(recorte_vivo, (5, 5), 0)
-        lab_vivo = cv2.cvtColor(blur_vivo, cv2.COLOR_BGR2LAB).astype(np.float32)
-        gray_vivo = cv2.cvtColor(blur_vivo, cv2.COLOR_BGR2GRAY)
-
-        if self.prev_gray_crop is None or self.prev_gray_crop.shape != gray_vivo.shape:
-            self.prev_gray_crop = gray_vivo.copy()
-            self.motion_hold_crop = np.zeros_like(gray_vivo)
-            return recorte_vivo
-
-        # 1. Detectamos movimiento real entre fotogramas (ignora fondo estático al 100%)
-        diff_mov = cv2.absdiff(gray_vivo, self.prev_gray_crop)
-        self.prev_gray_crop = gray_vivo.copy()
-
-        mov_ahora = (diff_mov > 16).astype(np.uint8) * 255
-        mov_ahora = cv2.morphologyEx(mov_ahora, cv2.MORPH_OPEN, self.k_small, iterations=1)
-        mov_ahora = cv2.dilate(mov_ahora, self.k_large, iterations=1)
-
-        # Mantenemos memoria breve del movimiento en vivo para que la mano/cuerpo en marcha esté siempre delante
-        self.motion_hold_crop = np.maximum(cv2.subtract(self.motion_hold_crop, 45), mov_ahora)
-
-        # 2. Capturamos una nueva pose congelada SOLO si hay movimiento real y el centro de movimiento avanza >= 16 px
-        px_mov = cv2.countNonZero(mov_ahora)
-        if px_mov >= 450:
-            M = cv2.moments(mov_ahora)
+        # 1. Solo registramos una nueva pose congelada cuando hay movimiento real dentro del cuadro (>= 14 px)
+        mov_portal = mov_full[y1:y2, x1:x2]
+        if cv2.countNonZero(mov_portal) >= 350:
+            M = cv2.moments(mov_portal)
             if M["m00"] > 0:
-                cx = M["m10"] / M["m00"]
-                cy = M["m01"] / M["m00"]
-
+                cx = x1 + (M["m10"] / M["m00"])
+                cy = y1 + (M["m01"] / M["m00"])
                 if self.ultimo_centroide is None:
                     self.ultimo_centroide = (cx, cy)
-                elif math.hypot(cx - self.ultimo_centroide[0], cy - self.ultimo_centroide[1]) >= 16.0:
-                    self.clones_fijos.append({
-                        "lab": lab_vivo.copy(),
-                        "clon_bgr": self._crear_clon_coloreado(recorte_vivo, self.color_idx),
-                    })
-                    self.color_idx += 1
-                    self.ultimo_centroide = (cx, cy)
+                elif math.hypot(cx - self.ultimo_centroide[0], cy - self.ultimo_centroide[1]) >= 14.0:
+                    if self._capturar_clon_en_portal(frame_vivo, alpha_full, x1, y1, x2, y2):
+                        self.ultimo_centroide = (cx, cy)
 
         if not self.clones_fijos:
             return recorte_vivo
 
         canvas = recorte_vivo.copy()
 
-        # 3. Pintamos cada clon congelado SOLO en los píxeles donde cambió respecto a la escena actual
-        # (el fondo estático de la habitación es idéntico en ambos y queda intacto sin manchas)
+        # 2. Pintamos todas las poses congeladas en uint16 rápido dentro de su intersección con el portal
         for clon in self.clones_fijos:
-            lab_pasado = clon["lab"]
-            if lab_pasado.shape[:2] != (rh, rw):
+            gx, gy, gw, gh = clon["gx"], clon["gy"], clon["gw"], clon["gh"]
+            ix1 = max(x1, gx)
+            iy1 = max(y1, gy)
+            ix2 = min(x2, gx + gw)
+            iy2 = min(y2, gy + gh)
+
+            if ix2 <= ix1 or iy2 <= iy1:
                 continue
 
-            dl = np.abs(lab_pasado[:, :, 0] - lab_vivo[:, :, 0]) * 0.55
-            da = np.abs(lab_pasado[:, :, 1] - lab_vivo[:, :, 1]) * 1.50
-            db = np.abs(lab_pasado[:, :, 2] - lab_vivo[:, :, 2]) * 1.50
-            mask_diff = ((dl + da + db) > 26.0).astype(np.uint8) * 255
+            cx1, cy1 = ix1 - gx, iy1 - gy
+            cx2, cy2 = ix2 - gx, iy2 - gy
+            px1, py1 = ix1 - x1, iy1 - y1
+            px2, py2 = ix2 - x1, iy2 - y1
 
-            mask_diff = cv2.morphologyEx(mask_diff, cv2.MORPH_OPEN, self.k_small, iterations=1)
-            mask_diff = cv2.morphologyEx(mask_diff, cv2.MORPH_CLOSE, self.k_large, iterations=1)
+            a = clon["alpha"][cy1:cy2, cx1:cx2, np.newaxis].astype(np.uint16)
+            src = clon["bgr"][cy1:cy2, cx1:cx2].astype(np.uint16)
+            dst = canvas[py1:py2, px1:px2].astype(np.uint16)
+            canvas[py1:py2, px1:px2] = ((src * a + dst * (255 - a)) >> 8).astype(np.uint8)
 
-            contornos, _ = cv2.findContours(mask_diff, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            mask_limpia = np.zeros((rh, rw), dtype=np.uint8)
-            for c in contornos:
-                if cv2.contourArea(c) >= 350:
-                    cv2.drawContours(mask_limpia, [c], -1, 255, -1)
-
-            sel = mask_limpia > 0
-            if np.any(sel):
-                canvas[sel] = clon["clon_bgr"][sel]
-
-        # 4. Prioridad absoluta de primer plano en vivo (tu cuerpo en movimiento + manos IA siempre encima al 100%)
-        live_fg = self.motion_hold_crop.copy()
-        if manos:
-            for m in manos:
-                lm = m.get("landmarks")
-                if lm is not None and len(lm) >= 21:
-                    pts_local = lm.copy()
-                    pts_local[:, 0] -= x1
-                    pts_local[:, 1] -= y1
-                    hull = cv2.convexHull(pts_local)
-                    cv2.fillConvexPoly(live_fg, hull, 255)
-                    cv2.polylines(live_fg, [hull], True, 255, 12)
-
-        live_sel = live_fg > 0
-        if np.any(live_sel):
-            canvas[live_sel] = recorte_vivo[live_sel]
+        # 3. Tu cuerpo, cara y manos en vivo se dibujan SIEMPRE ENCIMA al 100% (cero indecisiones)
+        a_vivo = alpha_full[y1:y2, x1:x2, np.newaxis].astype(np.uint16)
+        src_vivo = recorte_vivo.astype(np.uint16)
+        dst_canvas = canvas.astype(np.uint16)
+        canvas = ((src_vivo * a_vivo + dst_canvas * (255 - a_vivo)) >> 8).astype(np.uint8)
 
         return canvas

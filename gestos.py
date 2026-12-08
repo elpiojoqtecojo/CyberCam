@@ -14,7 +14,7 @@ URLS_MODELO = [
 
 
 class OneEuroFilter:
-    """Filtro adaptativo: sin temblor en reposo y seguimiento inmediato al mover."""
+    """Filtro adaptativo: elimina temblor en reposo y responde sin latencia al mover."""
     def __init__(self, min_cutoff=2.2, beta=0.14, d_cutoff=1.0):
         self.min_cutoff = float(min_cutoff)
         self.beta = float(beta)
@@ -55,7 +55,7 @@ class OneEuroFilter:
 
 
 class AIHandTrack:
-    """Seguimiento neuronal persistente de 21 puntos por mano."""
+    """Seguimiento neuronal persistente de 21 articulaciones por mano."""
     def __init__(self, track_id, landmarks_21):
         self.id = track_id
         self.landmarks = landmarks_21
@@ -63,7 +63,7 @@ class AIHandTrack:
         self.vel = np.zeros(2, dtype=np.float32)
 
         self.f_thumb = OneEuroFilter(min_cutoff=2.0, beta=0.12)
-        self.f_index = OneEuroFilter(min_cutoff=2.5, beta=0.16)
+        self.f_index = OneEuroFilter(min_cutoff=2.6, beta=0.16)
 
         self.thumb_tip = self.f_thumb.filter(landmarks_21[4])
         self.index_tip = self.f_index.filter(landmarks_21[8])
@@ -75,7 +75,7 @@ class AIHandTrack:
 
     def actualizar(self, landmarks_21):
         nueva_palma = landmarks_21[9]
-        self.vel = self.vel * 0.35 + (nueva_palma - self.palm_prev) * 0.65
+        self.vel = self.vel * 0.30 + (nueva_palma - self.palm_prev) * 0.70
         self.palm_prev = nueva_palma.copy()
 
         self.landmarks = landmarks_21
@@ -84,22 +84,20 @@ class AIHandTrack:
         self.thumb_tip = self.f_thumb.filter(landmarks_21[4])
         self.index_tip = self.f_index.filter(landmarks_21[8])
 
-        # Escala anatómica: muñeca (0) -> nudillo corazón (9)
         palm_scale = max(20.0, float(np.linalg.norm(landmarks_21[9] - landmarks_21[0])))
-        # Distancia estricta entre yema del pulgar (4) y yema del índice (8) para evitar falsos pellizcos
         d_tip = float(np.linalg.norm(landmarks_21[4] - landmarks_21[8]))
         ratio = d_tip / palm_scale
 
         if not self.pinching:
-            if ratio < 0.24:
+            if ratio < 0.25:
                 self.pinch_frames += 1
                 self.release_frames = 0
-                if self.pinch_frames >= 3:
+                if self.pinch_frames >= 2:
                     self.pinching = True
             else:
                 self.pinch_frames = 0
         else:
-            if ratio > 0.36:
+            if ratio > 0.37:
                 self.release_frames += 1
                 self.pinch_frames = 0
                 if self.release_frames >= 2:
@@ -108,16 +106,13 @@ class AIHandTrack:
                 self.release_frames = 0
 
     def obtener_roi_siguiente(self, w, h):
-        xs = self.landmarks[:, 0]
-        ys = self.landmarks[:, 1]
-        min_x, max_x = float(np.min(xs)), float(np.max(xs))
-        min_y, max_y = float(np.min(ys)), float(np.max(ys))
+        # Escala anclada a la palma (no se encoge al cerrar el pellizco) + expansión si hubo desenfoque
+        palm_scale = max(28.0, float(np.linalg.norm(self.landmarks[9] - self.landmarks[0])))
+        expansion_perdida = 1.0 + (self.missing_frames * 0.08)
+        lado = max(195.0, min(float(min(w, h)), palm_scale * 5.4 * expansion_perdida))
 
-        cx = (min_x + max_x) * 0.5 + float(self.vel[0]) * 0.85
-        cy = (min_y + max_y) * 0.5 + float(self.vel[1]) * 0.85
-
-        lado = max(max_x - min_x, max_y - min_y) * 2.15
-        lado = max(165.0, min(float(min(w, h)), lado))
+        cx = float(self.landmarks[9][0]) + float(self.vel[0]) * 1.05
+        cy = float(self.landmarks[9][1]) + float(self.vel[1]) * 1.05
 
         x1 = int(round(cx - lado * 0.5))
         y1 = int(round(cy - lado * 0.5))
@@ -147,7 +142,7 @@ class DetectorGestos:
         self.face_frontal = cv2.CascadeClassifier(os.path.join(base_xml, "haarcascade_frontalface_default.xml"))
         self.face_profile = cv2.CascadeClassifier(os.path.join(base_xml, "haarcascade_profileface.xml"))
 
-        self.ultima_cara = None
+        self.ultima_cara = None  # (fx, fy, fw, fh) en escala 240x135
         self.ttl_cara = 0
         self.tracks = {}
         self.next_id = 1
@@ -156,7 +151,7 @@ class DetectorGestos:
 
     def _cargar_modelo_ia(self):
         if not os.path.exists(MODELO_ONNX):
-            print("[IA] Descargando red neuronal de 21 puntos...", flush=True)
+            print("[IA] Descargando modelo neuronal de 21 puntos...", flush=True)
             tmp_path = MODELO_ONNX + ".tmp"
             for url in URLS_MODELO:
                 try:
@@ -188,7 +183,19 @@ class DetectorGestos:
         self.upper_hsv = np.array([min(180, qh80[0] + 12), min(255, qh80[1] + 45), 255], dtype=np.uint8)
         self.calibrado = True
 
-    def _anatomia_valida(self, pts_21):
+    def _en_zona_cabeza(self, pt_xy, w, h):
+        if self.ultima_cara is None:
+            return False
+        fx, fy, fw, fh = self.ultima_cara
+        sx, sy = w / 240.0, h / 135.0
+        hx1 = (fx - fw * 0.35) * sx
+        hx2 = (fx + fw * 1.35) * sx
+        hy2 = (fy + fh * 1.45) * sy
+        return (hx1 <= pt_xy[0] <= hx2) and (0.0 <= pt_xy[1] <= hy2)
+
+    def _anatomia_valida(self, pts_21, w, h):
+        if self._en_zona_cabeza(pts_21[9], w, h):
+            return False
         palm = float(np.linalg.norm(pts_21[9] - pts_21[0]))
         if palm < 18.0 or palm > 340.0:
             return False
@@ -237,32 +244,39 @@ class DetectorGestos:
         pts_21[:, 0] = x1 + (landmarks_raw[:, 0] / 224.0) * lado
         pts_21[:, 1] = y1 + (landmarks_raw[:, 1] / 224.0) * lado
 
-        if not self._anatomia_valida(pts_21):
+        if not self._anatomia_valida(pts_21, w, h):
             return 0.0, None
 
         return conf, pts_21
 
-    def _actualizar_mascara_cara(self, gray, pw, ph):
-        if self.frame_count % 10 == 1:
+    def _actualizar_mascara_cara(self, gray):
+        if self.frame_count % 6 == 1:
             caras = []
             if not self.face_frontal.empty():
-                f = self.face_frontal.detectMultiScale(gray, scaleFactor=1.18, minNeighbors=4, minSize=(20, 20))
+                f = self.face_frontal.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(20, 20))
                 if len(f) > 0:
                     caras.extend(f)
             if not caras and not self.face_profile.empty():
-                p = self.face_profile.detectMultiScale(gray, scaleFactor=1.18, minNeighbors=4, minSize=(20, 20))
+                p = self.face_profile.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(20, 20))
                 if len(p) > 0:
                     caras.extend(p)
 
             if caras:
                 self.ultima_cara = max(caras, key=lambda c: c[2] * c[3])
-                self.ttl_cara = 40
+                self.ttl_cara = 45
             elif self.ttl_cara > 0:
                 self.ttl_cara -= 1
             else:
                 self.ultima_cara = None
         elif self.ttl_cara > 0:
             self.ttl_cara -= 1
+
+    def obtener_cara_normalizada(self):
+        """Devuelve (fx, fy, fw, fh) normalizado [0..1] para que efectos.py proteja rostro y cabeza."""
+        if self.ultima_cara is None:
+            return None
+        fx, fy, fw, fh = self.ultima_cara
+        return (fx / 240.0, fy / 135.0, fw / 240.0, fh / 135.0)
 
     def _buscar_rois_nuevas(self, frame, excluir_tracks):
         h, w, _ = frame.shape
@@ -271,7 +285,7 @@ class DetectorGestos:
         sx, sy = w / float(pw), h / float(ph)
 
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-        self._actualizar_mascara_cara(gray, pw, ph)
+        self._actualizar_mascara_cara(gray)
 
         ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
         y_ch, cr_ch, cb_ch = cv2.split(ycrcb)
@@ -300,7 +314,7 @@ class DetectorGestos:
 
         if self.ultima_cara is not None:
             fx, fy, fw, fh = self.ultima_cara
-            mask[0:min(ph, int(fy + fh * 1.55)), max(0, int(fx - fw * 0.45)):min(pw, int(fx + fw * 1.45))] = 0
+            mask[0:min(ph, int(fy + fh * 1.65)), max(0, int(fx - fw * 0.45)):min(pw, int(fx + fw * 1.45))] = 0
 
         for tr in excluir_tracks:
             rx1, ry1, lado = tr.obtener_roi_siguiente(w, h)
@@ -319,16 +333,16 @@ class DetectorGestos:
             bx, by, bw, bh = cv2.boundingRect(c)
             cx = (bx + bw * 0.5) * sx
             cy = (by + bh * 0.42) * sy
-            lado = max(bw * sx, bh * sy) * 1.75
-            lado = max(160.0, min(float(min(w, h)), lado))
+            lado = max(bw * sx, bh * sy) * 1.85
+            lado = max(180.0, min(float(min(w, h)), lado))
             rois.append((int(round(cx - lado * 0.5)), int(round(cy - lado * 0.5)), int(round(lado))))
 
         if len(rois) == 0:
-            lado_std = int(round(h * 0.52))
+            lado_std = int(round(h * 0.55))
             zonas_std = [
-                (int(w * 0.06), int(h * 0.24), lado_std),
-                (int(w * 0.94) - lado_std, int(h * 0.24), lado_std),
-                (int(w * 0.50) - lado_std // 2, int(h * 0.28), lado_std),
+                (int(w * 0.05), int(h * 0.22), lado_std),
+                (int(w * 0.95) - lado_std, int(h * 0.22), lado_std),
+                (int(w * 0.50) - lado_std // 2, int(h * 0.26), lado_std),
             ]
             rois.append(zonas_std[self.zona_escaneo % len(zonas_std)])
             self.zona_escaneo += 1
@@ -345,12 +359,12 @@ class DetectorGestos:
             if self.mostrar_debug:
                 cv2.rectangle(frame, (rx1, ry1), (rx1 + lado, ry1 + lado), (120, 120, 130), 1)
 
-            _, pts_21 = self._inferir_21_puntos(frame, rx1, ry1, lado, conf_min=0.35)
+            _, pts_21 = self._inferir_21_puntos(frame, rx1, ry1, lado, conf_min=0.38)
             if pts_21 is not None:
                 tr.actualizar(pts_21)
             else:
                 tr.missing_frames += 1
-                if tr.missing_frames > 14:
+                if tr.missing_frames > 12:
                     ids_borrar.append(t_id)
 
         for t_id in ids_borrar:
@@ -364,11 +378,11 @@ class DetectorGestos:
                 if self.mostrar_debug:
                     cv2.rectangle(frame, (rx1, ry1), (rx1 + lado, ry1 + lado), (80, 180, 255), 1)
 
-                _, pts_21 = self._inferir_21_puntos(frame, rx1, ry1, lado, conf_min=0.60)
+                _, pts_21 = self._inferir_21_puntos(frame, rx1, ry1, lado, conf_min=0.58)
                 if pts_21 is not None:
                     nuevo_centro = pts_21[9]
                     duplicado = any(
-                        float(np.linalg.norm(nuevo_centro - tr.landmarks[9])) < 70.0
+                        float(np.linalg.norm(nuevo_centro - tr.landmarks[9])) < 85.0
                         for tr in self.tracks.values()
                     )
                     if not duplicado:
